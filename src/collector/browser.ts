@@ -7,10 +7,12 @@
  *  - 我们只通过 CDP 旁观 WebSocket 帧，不改写页面逻辑
  *
  * 单浏览器实例、单 context（共享指纹），每个直播间一个 page。
+ * Chrome 用户目录固定在 data/browser-profile，跨进程复用。
  */
 
 import { chromium, type Browser, type BrowserContext, type Page, type CDPSession } from 'playwright-core';
 import { existsSync } from 'node:fs';
+import { join } from 'node:path';
 // cookieStore 已迁移至 accountStore（多账号模型），共享 context 不再注入全局 cookie。
 // 账号有 cookie 时 collector 会传入 opts.cookie 创建独立 context；无 cookie 时用共享 context 匿名访问。
 
@@ -29,6 +31,18 @@ const DEFAULT_CHROME_PATHS = [
 
 const FALLBACK_HEADLESS_SHELL =
   process.env.HOME + '/Library/Caches/ms-playwright/chromium_headless_shell-1234/chrome-headless-shell-mac-arm64/chrome-headless-shell';
+
+/**
+ * 采集浏览器的用户目录。每次调用时再取 cwd，避免模块加载时就把路径定死。
+ *
+ * 必须跨进程复用同一目录。playwright 的 chromium.launch() 每次都新建临时 profile，
+ * 非域 Windows 上全新 profile 的第一次启动会用空口令试一次交互式登录（事件 4625），
+ * 消耗账户锁定阈值。预置 Local State、First Run 或 --no-first-run 都挡不住，
+ * 只有复用 Chrome 自己初始化过的目录才不再计数。见 GitHub issue 17。
+ */
+function browserProfileDir(): string {
+  return join(process.cwd(), 'data', 'browser-profile');
+}
 
 /** 探测本机 Chrome / Chromium 可执行文件路径，找不到返回 undefined */
 export function findChrome(): string | undefined {
@@ -109,26 +123,7 @@ export class BrowserManager {
         if (this.browser) return;
         const exec = this.opts.executablePath;
         if (!exec) throw new Error('未找到 Chrome 可执行文件，请通过 executablePath 指定');
-        this.browser = await chromium.launch({
-          executablePath: exec,
-          headless: this.opts.headless,
-          args: [
-            '--disable-blink-features=AutomationControlled',
-            '--autoplay-policy=no-user-gesture-required',
-            '--no-sandbox',
-            '--disable-dev-shm-usage',
-            '--mute-audio',
-          ],
-        });
-        this.context = await this.browser.newContext({
-          userAgent: this.opts.userAgent,
-          viewport: { width: 1440, height: 900 },
-          locale: 'zh-CN',
-        });
-        // 抹除自动化痕迹
-        await this.context.addInitScript(() => {
-          Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
-        });
+        await this.launch(exec);
       } catch (e) {
         // 启动失败也要清掉 pending，允许下次重试
         this.pending = null;
@@ -136,6 +131,34 @@ export class BrowserManager {
       }
     })();
     await this.pending;
+  }
+
+  /**
+   * 用固定用户目录启动 Chrome，并把它作为共享 context。
+   * 启动时自带的 about:blank 不能关：持久化 context 靠这个页面撑住浏览器进程。
+   */
+  private async launch(executablePath: string): Promise<void> {
+    this.context = await chromium.launchPersistentContext(browserProfileDir(), {
+      executablePath,
+      headless: this.opts.headless,
+      userAgent: this.opts.userAgent,
+      viewport: { width: 1440, height: 900 },
+      locale: 'zh-CN',
+      args: [
+        '--disable-blink-features=AutomationControlled',
+        '--autoplay-policy=no-user-gesture-required',
+        '--no-sandbox',
+        '--disable-dev-shm-usage',
+        '--mute-audio',
+      ],
+    });
+    const browser = this.context.browser();
+    if (!browser) throw new Error('浏览器启动失败');
+    this.browser = browser;
+    // 抹除自动化痕迹
+    await this.context.addInitScript(() => {
+      Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
+    });
   }
 
   /**

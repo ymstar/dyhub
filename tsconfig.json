@@ -17,5 +17,5 @@
     "noUnusedParameters": false
   },
   "include": ["src/**/*"],
-  "exclude": ["node_modules", "dist", "spike"]
+  "exclude": ["node_modules", "dist", "spike", "src/**/*.test.ts"]
 }
