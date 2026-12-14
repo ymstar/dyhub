@@ -1,0 +1,56 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="672" viewBox="0 0 1200 672" role="img" aria-labelledby="title desc">
+  <title id="title">DyHub 数据流</title>
+  <desc id="desc">浏览器内核与轻量内核进入同一条管道：归一化成 DanmakuEvent，去重，进入事件总线，再分成 WebSocket、SSE 和 Webhook。控制面不在这条数据流上。</desc>
+  <rect width="1200" height="672" rx="28" fill="#F4F3EE"/>
+
+  <g font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif">
+    <text x="48" y="56" fill="#6B7280" font-size="18" font-weight="650">采集 · 两套内核，产出同一条原始消息</text>
+
+    <rect x="48" y="76" width="536" height="132" rx="16" fill="#FFFFFF" stroke="#DDD8CE"/>
+    <text x="76" y="124" fill="#1A1B1C" font-size="28" font-weight="720">浏览器内核</text>
+    <text x="76" y="160" fill="#3C4450" font-size="20">Chrome 打开直播间，CDP 旁观帧</text>
+    <text x="76" y="186" fill="#5C6570" font-size="18">默认 · 页面自己完成签名</text>
+
+    <rect x="616" y="76" width="536" height="132" rx="16" fill="#FFFFFF" stroke="#DDD8CE"/>
+    <text x="644" y="124" fill="#1A1B1C" font-size="28" font-weight="720">轻量内核</text>
+    <text x="644" y="160" fill="#3C4450" font-size="20">纯代码直连弹幕 wss</text>
+    <text x="644" y="186" fill="#8C4A32" font-size="18">无浏览器 · 签名脚本可能失效</text>
+
+    <path d="M600 208 V232" fill="none" stroke="#B7B1A6" stroke-width="1.5"/>
+    <path d="M594 226 L600 236 L606 226" fill="none" stroke="#B7B1A6" stroke-width="1.5" stroke-linejoin="round"/>
+
+    <text x="48" y="268" fill="#6B7280" font-size="18" font-weight="650">管道 · 翻译一次，后面都认这一种事件</text>
+
+    <rect x="48" y="288" width="352" height="132" rx="16" fill="#FFFFFF" stroke="#DDD8CE"/>
+    <text x="76" y="336" fill="#1A1B1C" font-size="28" font-weight="720">归一化</text>
+    <text x="76" y="372" fill="#3C4450" font-size="20">私有协议译成</text>
+    <text x="76" y="398" fill="#0E7490" font-size="20" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">DanmakuEvent</text>
+
+    <rect x="424" y="288" width="352" height="132" rx="16" fill="#FFFFFF" stroke="#DDD8CE"/>
+    <text x="452" y="336" fill="#1A1B1C" font-size="28" font-weight="720">去重</text>
+    <text x="452" y="376" fill="#3C4450" font-size="20">按事件 id 做滑动窗口</text>
+
+    <rect x="800" y="288" width="352" height="132" rx="16" fill="#FFFFFF" stroke="#DDD8CE"/>
+    <text x="828" y="336" fill="#1A1B1C" font-size="28" font-weight="720">事件总线</text>
+    <text x="828" y="376" fill="#3C4450" font-size="20">按房间和类型过滤</text>
+
+    <path d="M600 420 V444" fill="none" stroke="#B7B1A6" stroke-width="1.5"/>
+    <path d="M594 438 L600 448 L606 438" fill="none" stroke="#B7B1A6" stroke-width="1.5" stroke-linejoin="round"/>
+
+    <text x="48" y="480" fill="#6B7280" font-size="18" font-weight="650">分发 · 消费端只选一条通道</text>
+
+    <rect x="48" y="500" width="352" height="92" rx="16" fill="#FFFFFF" stroke="#DDD8CE"/>
+    <text x="76" y="538" fill="#1A1B1C" font-size="26" font-weight="720">WebSocket</text>
+    <text x="76" y="568" fill="#0E7490" font-size="20" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">/ws</text>
+
+    <rect x="424" y="500" width="352" height="92" rx="16" fill="#FFFFFF" stroke="#DDD8CE"/>
+    <text x="452" y="538" fill="#1A1B1C" font-size="26" font-weight="720">SSE</text>
+    <text x="452" y="568" fill="#0E7490" font-size="20" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">/api/events</text>
+
+    <rect x="800" y="500" width="352" height="92" rx="16" fill="#FFFFFF" stroke="#DDD8CE"/>
+    <text x="828" y="538" fill="#1A1B1C" font-size="26" font-weight="720">Webhook</text>
+    <text x="828" y="568" fill="#0E7490" font-size="20" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">HMAC-SHA256</text>
+
+    <text x="48" y="636" fill="#6B7280" font-size="18">控制面（房间管理、统计、控制台）走 HTTP 旁路，不在这条数据流上。</text>
+  </g>
+</svg>
