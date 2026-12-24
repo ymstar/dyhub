@@ -34,6 +34,8 @@ export interface SessionLike {
   screenshot?(): Promise<Buffer>;
   /** 会话自带的直播间主播信息（轻量内核连接时解析；无则走 fetchRoomMeta 兜底） */
   meta?: RoomMeta | null;
+  /** 直播间已结束/未开播（终态，不应自动重连） */
+  ended?: boolean;
 }
 
 export interface RoomInfo {
@@ -62,6 +64,14 @@ export interface CollectorOptions {
   onMessage: (msg: RawProtoMessage, meta: { roomId: string }) => void;
   /** 房间状态变更回调（由上层 index.ts 接线，发布 RoomStatusEvent 到 EventBus） */
   onStatusChange?: (roomId: string, status: string, error?: string) => void;
+  /** 意外断线后自动重连（默认开启） */
+  autoReconnect?: boolean;
+  /** 自动重连首次等待时间（毫秒，默认 3000），失败后指数退避，最长 60 秒一次 */
+  reconnectDelayMs?: number;
+  /** live 会话多久收不到新的推送帧视为假死（毫秒，默认 90000；0 关闭） */
+  staleFrameTimeoutMs?: number;
+  /** 会话状态轮询间隔（毫秒，默认 2000） */
+  pollIntervalMs?: number;
 }
 
 /** 房间操作（发弹幕 / 取流地址 / 截图）失败，带建议的 HTTP 状态码 */
@@ -89,17 +99,31 @@ export class Collector {
   private readonly onStatusChange?: CollectorOptions['onStatusChange'];
   /** 每房间上次已知状态，用于轮询去重 */
   private lastStatus = new Map<string, string>();
-  /** 状态轮询定时器（2s 检测会话内部状态变更，如 wss 断开 / 页面关闭） */
+  /** 状态轮询定时器（默认 2s 检测会话内部状态变更，如 wss 断开 / 页面关闭） */
   private statusTimer: ReturnType<typeof setInterval> | null = null;
+  private readonly autoReconnect: boolean;
+  private readonly reconnectDelayMs: number;
+  private readonly staleFrameTimeoutMs: number;
+  /** 自动重连定时器（roomId → timer） */
+  private reconnectTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  /** 连续自动重连次数，用于指数退避 */
+  private reconnectAttempts = new Map<string, number>();
+  /** 曾经进入 live 的会话；只有它们意外中断才会自动重连 */
+  private liveSessions = new WeakSet<SessionLike>();
+  /** 已按断开处理的会话，避免轮询重复触发 */
+  private deadSessions = new WeakSet<SessionLike>();
+  /** 每个会话最近一次观察到的帧数与时间，用于发现假死 */
+  private sessionWatch = new WeakMap<SessionLike, { frames: number; at: number; liveSince: number }>();
 
   constructor(opts: CollectorOptions) {
     this.browser = opts.browser;
     this.createSession = opts.createSession;
     this.onMessage = opts.onMessage;
     this.onStatusChange = opts.onStatusChange;
-    if (this.onStatusChange) {
-      this.statusTimer = setInterval(() => this.pollStatuses(), 2000);
-    }
+    this.autoReconnect = opts.autoReconnect ?? true;
+    this.reconnectDelayMs = opts.reconnectDelayMs ?? 3000;
+    this.staleFrameTimeoutMs = opts.staleFrameTimeoutMs ?? 90_000;
+    this.statusTimer = setInterval(() => this.pollStatuses(), opts.pollIntervalMs ?? 2000);
   }
 
   /**
@@ -111,6 +135,8 @@ export class Collector {
   async connect(roomId: string, opts?: { accountId?: string }): Promise<RoomInfo> {
     const accountId = opts?.accountId ?? accountStore.getDefaultAccountId();
     if (!accountId) throw new RoomActionError('没有可用的账号，请先在控制台创建', 400);
+    // 手动重连优先于排队中的自动重连
+    this.cancelReconnect(roomId);
 
     const existingAccount = this.roomAccounts.get(roomId);
 
@@ -148,6 +174,7 @@ export class Collector {
         return this.getRoomInfo(roomId)!;
       }
       // 上一次连接已关闭/失败：清理旧会话与状态，允许重新连接
+      this.deadSessions.add(stale);
       this.sessions.delete(roomId);
       await stale.stop();
       this.errors.delete(roomId);
@@ -191,7 +218,7 @@ export class Collector {
       });
     };
     session.waitForLive(30_000).then((ok) => {
-      if (!this.sessions.has(roomId)) return;
+      if (this.sessions.get(roomId) !== session) return;
       if (!ok && session.status !== 'live') {
         const msg = (() => {
           if (session.status === 'closed') {
@@ -209,6 +236,7 @@ export class Collector {
         ensureMeta(0);
         return;
       }
+      this.liveSessions.add(session);
       setProgress('live');
       this.fireStatusChange(roomId, 'live');
       ensureMeta(0);
@@ -263,8 +291,11 @@ export class Collector {
 
   /** 停止一个直播间的采集（保留房间记录与主播信息，随时可恢复连接） */
   async disconnect(roomId: string): Promise<void> {
+    this.cancelReconnect(roomId);
+    this.reconnectAttempts.delete(roomId);
     const s = this.sessions.get(roomId);
     if (s) {
+      this.deadSessions.add(s);
       await s.stop();
       this.sessions.delete(roomId);
       const accountId = this.roomAccounts.get(roomId);
@@ -283,8 +314,11 @@ export class Collector {
 
   /** 彻底删除一个房间（含已停止保留的记录），房间从列表消失 */
   async removeRoom(roomId: string): Promise<void> {
+    this.cancelReconnect(roomId);
+    this.reconnectAttempts.delete(roomId);
     const s = this.sessions.get(roomId);
     if (s) {
+      this.deadSessions.add(s);
       await s.stop();
       this.sessions.delete(roomId);
       this.fireStatusChange(roomId, 'stopped');
@@ -332,6 +366,8 @@ export class Collector {
   }
 
   async disconnectAll(): Promise<void> {
+    for (const roomId of [...this.reconnectTimers.keys()]) this.cancelReconnect(roomId);
+    this.reconnectAttempts.clear();
     const ids = [...this.sessions.keys()];
     for (const id of ids) await this.disconnect(id);
     if (this.statusTimer) {
@@ -351,9 +387,101 @@ export class Collector {
 
   /** 轮询所有活跃会话状态，检测会话内部状态变更（wss 断开 / 页面关闭等） */
   private pollStatuses(): void {
+    const now = Date.now();
     for (const [roomId, session] of this.sessions) {
       const error = this.errors.get(roomId);
       this.fireStatusChange(roomId, session.status, error);
+
+      if (session.status === 'live') {
+        // 延迟进入 live 后把进度修正回来（超过 waitForLive 超时的情况）
+        if (this.deadSessions.has(session)) {
+          this.deadSessions.delete(session);
+          this.cancelReconnect(roomId);
+        }
+        this.liveSessions.add(session);
+        const progress = this.progress.get(roomId);
+        if (progress && progress.step !== 'live') {
+          this.progress.set(roomId, { step: 'live', ts: now });
+        }
+        const stats = session.stats();
+        let watch = this.sessionWatch.get(session);
+        if (!watch) {
+          watch = { frames: stats.frameCount, at: now, liveSince: now };
+          this.sessionWatch.set(session, watch);
+        } else if (stats.frameCount !== watch.frames) {
+          watch.frames = stats.frameCount;
+          watch.at = now;
+        } else if (
+          this.autoReconnect &&
+          this.staleFrameTimeoutMs > 0 &&
+          now - watch.at > this.staleFrameTimeoutMs
+        ) {
+          this.handleDeadSession(
+            roomId,
+            session,
+            `超过 ${Math.ceil(this.staleFrameTimeoutMs / 1000)} 秒没有收到新的推送帧`,
+          );
+          continue;
+        }
+        // 稳定直播一段时间后重置退避，避免长时间运行后重连越来越慢
+        if (now - watch.liveSince >= 60_000) this.reconnectAttempts.delete(roomId);
+      } else if (
+        this.autoReconnect &&
+        (session.status === 'closed' || session.status === 'error') &&
+        this.liveSessions.has(session) &&
+        !this.deadSessions.has(session) &&
+        !session.ended
+      ) {
+        this.handleDeadSession(roomId, session, error ?? '采集会话意外中断');
+      }
     }
+  }
+
+  /** 处理意外断线：标记错误、停掉旧会话并排队自动重连 */
+  private handleDeadSession(roomId: string, session: SessionLike, reason: string): void {
+    if (this.deadSessions.has(session)) return;
+    this.deadSessions.add(session);
+    this.errors.set(roomId, reason);
+    this.progress.set(roomId, { step: 'error', detail: reason, ts: Date.now() });
+    if (session.status !== 'closed' && session.status !== 'error') session.status = 'closed';
+    this.fireStatusChange(roomId, session.status, reason);
+    void session.stop().catch(() => {});
+    this.scheduleReconnect(roomId, reason);
+  }
+
+  private scheduleReconnect(roomId: string, reason: string): void {
+    if (!this.autoReconnect || this.reconnectTimers.has(roomId)) return;
+    const attempts = this.reconnectAttempts.get(roomId) ?? 0;
+    const delay = Math.min(this.reconnectDelayMs * 2 ** attempts, 60_000);
+    this.reconnectAttempts.set(roomId, attempts + 1);
+    console.warn(`[dyhub] 房间 ${roomId} ${reason}，${delay}ms 后自动重连（第 ${attempts + 1} 次）`);
+    const timer = setTimeout(() => {
+      this.reconnectTimers.delete(roomId);
+      void this.reconnectRoom(roomId);
+    }, delay);
+    this.reconnectTimers.set(roomId, timer);
+  }
+
+  private async reconnectRoom(roomId: string): Promise<void> {
+    const session = this.sessions.get(roomId);
+    if (session && (session.status === 'live' || session.ended)) return;
+    const accountId = this.roomAccounts.get(roomId);
+    if (!accountId) return;
+    try {
+      await this.connect(roomId, { accountId });
+    } catch (e) {
+      const message = (e as Error)?.message ?? String(e);
+      const detail = `自动重连失败: ${message}`;
+      this.errors.set(roomId, detail);
+      this.progress.set(roomId, { step: 'error', detail, ts: Date.now() });
+      this.scheduleReconnect(roomId, detail);
+    }
+  }
+
+  private cancelReconnect(roomId: string): void {
+    const timer = this.reconnectTimers.get(roomId);
+    if (!timer) return;
+    clearTimeout(timer);
+    this.reconnectTimers.delete(roomId);
   }
 }
