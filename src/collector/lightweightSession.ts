@@ -187,6 +187,8 @@ export class LightweightSession {
   readonly roomId: string;
   readonly startedAt = Date.now();
   status: 'connecting' | 'live' | 'closed' | 'error' = 'connecting';
+  /** 直播间已结束/未开播（终态，不应自动重连） */
+  ended = false;
 
   private ws: WebSocket | null = null;
   private hbTimer: ReturnType<typeof setInterval> | null = null;
@@ -317,6 +319,7 @@ export class LightweightSession {
           const st = parseRoomStatus(html);
           if (st !== null && st !== 2) {
             this.roomClosed = true;
+            this.ended = true;
             throw new Error('直播间已结束或未开播');
           }
           return m[1];

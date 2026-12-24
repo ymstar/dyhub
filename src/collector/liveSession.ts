@@ -31,6 +31,8 @@ export class LiveSession {
   readonly roomId: string;
   readonly startedAt: number = Date.now();
   status: LiveSessionStatus = 'connecting';
+  /** 直播间已结束/未开播（终态，不应自动重连） */
+  ended = false;
 
   private page: Page;
   private cdp: CDPSession;
@@ -104,6 +106,14 @@ export class LiveSession {
         this.opts.onError?.(new Error(`房间 ${this.roomId} 页面已关闭`));
       }
     });
+    // 渲染进程崩溃不会触发 page 'close'，必须单独监听；否则会话会一直停在 live，
+    // 上层看不到异常，采集也就无声停止了。
+    this.page.on('crash', () => {
+      if (this.stopped) return;
+      this.stopped = true;
+      this.status = 'closed';
+      this.opts.onError?.(new Error(`房间 ${this.roomId} 采集页面崩溃`));
+    });
   }
 
   /** 等待直播间进入可采集状态：先校验开播状态，再等 wss 建立（最多 timeoutMs） */
@@ -113,6 +123,7 @@ export class LiveSession {
     //    详见 parseRoomStatus 的注释；若未来发现误判，改为仅拒绝明确未开播的值。
     const roomStatus = await this.getRoomStatus();
     if (roomStatus != null && roomStatus !== 2) {
+      this.ended = true;
       await this.stop(); // status='closed' + 关闭页面，避免 wss 帧再把状态翻成 live
       return false;
     }
